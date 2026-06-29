@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Aurora SC-7 — Studio Condenser</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000000;
+  }
+  #scene {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    /* Subtle filmic punch on the rendered canvas */
+    filter: contrast(1.05) brightness(1.02);
+  }
+  /* Full-screen cinematic vignette */
+  #vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 10;
+    background: radial-gradient(
+      ellipse at center,
+      rgba(0, 0, 0, 0) 38%,
+      rgba(0, 0, 0, 0.5) 100%
+    );
+  }
+</style>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div id="vignette"></div>
+
+  <!-- Required CDN libraries (only external dependencies) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
+
+  <script>
+  (function () {
+    'use strict';
+
+    // ---------------------------------------------------------------------
+    // Renderer
+    // ---------------------------------------------------------------------
+    const canvas = document.getElementById('scene');
+    const renderer = new THREE.WebGLRenderer({
+      canvas: canvas,
+      antialias: true,
+      alpha: false,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.physicallyCorrectLights = true;
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.2;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    // ---------------------------------------------------------------------
+    // Scene & camera
+    // ---------------------------------------------------------------------
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x000000);
+
+    const camera = new THREE.PerspectiveCamera(
+      45,
+      window.innerWidth / window.innerHeight,
+      0.01,
+      100
+    );
+    const CAM_RADIUS = 1.5; // pulled back slightly so the full explosion frames cleanly
+    camera.position.set(0, 0.1, CAM_RADIUS);
+    camera.lookAt(0, 0, 0);
+
+    // ---------------------------------------------------------------------
+    // Procedural studio environment (self-contained, canvas gradient -> PMREM)
+    // Gives the dark anodized metal believable soft studio reflections.
+    // ---------------------------------------------------------------------
+    function makeEnvTexture() {
+      const c = document.createElement('canvas');
+      c.width = 1024;
+      c.height = 512;
+      const ctx = c.getContext('2d');
+
+      // Base vertical gradient: dark floor -> lifted "sky" (keeps metal readable)
+      const g = ctx.createLinearGradient(0, 0, 0, c.height);
+      g.addColorStop(0.0, '#3a4150'); // top / overhead
+      g.addColorStop(0.45, '#1b1f27');
+      g.addColorStop(1.0, '#060708'); // floor
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, c.width, c.height);
+
+      // Soft overhead "softbox" — crisp bright band gives the long body streak
+      const sb = ctx.createLinearGradient(0, 0, 0, c.height * 0.36);
+      sb.addColorStop(0.0, 'rgba(255,252,245,1.0)');
+      sb.addColorStop(1.0, 'rgba(255,252,245,0.0)');
+      ctx.fillStyle = sb;
+      ctx.fillRect(c.width * 0.20, 0, c.width * 0.42, c.height * 0.36);
+
+      // Cool side reflection strip (rim feel) on the right
+      const rim = ctx.createLinearGradient(c.width * 0.78, 0, c.width, 0);
+      rim.addColorStop(0.0, 'rgba(150,190,255,0.0)');
+      rim.addColorStop(1.0, 'rgba(150,190,255,0.55)');
+      ctx.fillStyle = rim;
+      ctx.fillRect(c.width * 0.78, c.height * 0.1, c.width * 0.22, c.height * 0.7);
+
+      // Warm low accent on the left (near base)
+      const warm = ctx.createRadialGradient(
+        c.width * 0.12, c.height * 0.72, 0,
+        c.width * 0.12, c.height * 0.72, c.width * 0.2
+      );
+      warm.addColorStop(0.0, 'rgba(255,120,70,0.4)');
+      warm.addColorStop(1.0, 'rgba(255,120,70,0.0)');
+      ctx.fillStyle = warm;
+      ctx.fillRect(0, c.height * 0.45, c.width * 0.35, c.height * 0.55);
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      tex.encoding = THREE.sRGBEncoding;
+      return tex;
+    }
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    pmrem.compileEquirectangularShader();
+    const envEquirect = makeEnvTexture();
+    const envRT = pmrem.fromEquirectangular(envEquirect);
+    scene.environment = envRT.texture;
+    envEquirect.dispose();
+    pmrem.dispose();
+
+    // ---------------------------------------------------------------------
+    // Procedural perforated-grille alpha map (512x512 in-memory canvas)
+    // Dense grid of bright dots over black -> reads as fine perforated metal
+    // mesh rather than a flat black cylinder. White = opaque metal,
+    // tiny interstitial gaps = perforations.
+    // ---------------------------------------------------------------------
+    function makeGrilleAlpha() {
+      const size = 512;
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, size, size);
+
+      const cols = 40;
+      const rows = 40;
+      const cw = size / cols;
+      const ch = size / rows;
+      const r = cw * 0.52; // dots nearly touch -> thin perforation gaps
+
+      ctx.fillStyle = '#ffffff';
+      for (let y = 0; y < rows; y++) {
+        const offset = (y % 2) * (cw * 0.5); // hex-style stagger = refined mesh
+        for (let x = -1; x <= cols; x++) {
+          const cx = x * cw + offset + cw * 0.5;
+          const cy = y * ch + ch * 0.5;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(3, 1); // wrap the fine pattern around the cylinder
+      tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      return tex;
+    }
+
+    // ---------------------------------------------------------------------
+    // Materials
+    // ---------------------------------------------------------------------
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: 0x1a1a1a,
+      metalness: 0.95,
+      roughness: 0.15,
+      envMapIntensity: 1.25
+    });
+
+    const grilleMat = new THREE.MeshStandardMaterial({
+      color: 0x2a2a2a,
+      metalness: 0.9,
+      roughness: 0.2,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      alphaMap: makeGrilleAlpha(),
+      alphaTest: 0.35,
+      depthWrite: true,
+      envMapIntensity: 1.1
+    });
+
+    const ringMat = new THREE.MeshStandardMaterial({
+      color: 0x111111,
+      metalness: 0.98,
+      roughness: 0.08,
+      envMapIntensity: 1.6
+    });
+
+    const bandMat = new THREE.MeshStandardMaterial({
+      color: 0x222222,
+      metalness: 0.1,
+      roughness: 0.95,
+      envMapIntensity: 0.15
+    });
+
+    const xlrMat = new THREE.MeshStandardMaterial({
+      color: 0x333333,
+      metalness: 0.7,
+      roughness: 0.3,
+      envMapIntensity: 0.9
+    });
+
+    // ---------------------------------------------------------------------
+    // Microphone assembly
+    // Each major component lives in its own group so it can animate alone.
+    // ---------------------------------------------------------------------
+    const micGroup = new THREE.Group();
+    scene.add(micGroup);
+
+    function enableShadows(mesh) {
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    // --- Main body group (tube + bottom taper) — the center reference ---
+    const mainBody = new THREE.Group();
+
+    const tube = enableShadows(new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.12, 0.55, 32),
+      bodyMat
+    ));
+    tube.position.y = 0; // body spans -0.275 .. +0.275
+    mainBody.add(tube);
+
+    const taper = enableShadows(new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.07, 0.08, 32),
+      bodyMat
+    ));
+    taper.position.y = -0.275 - 0.04; // directly below the tube
+    mainBody.add(taper);
+    micGroup.add(mainBody);
+
+    // --- Top dome (sits precisely on the upper end of the cylinder) ---
+    const topDome = new THREE.Group();
+    const dome = enableShadows(new THREE.Mesh(
+      new THREE.SphereGeometry(0.12, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2),
+      bodyMat
+    ));
+    dome.position.y = 0.275; // flat base flush with tube top
+    topDome.add(dome);
+    micGroup.add(topDome);
+
+    // --- Perforated grille (around upper ~55% of the body) ---
+    const grilleMesh = new THREE.Group();
+    const grille = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.125, 0.125, 0.3, 32, 1, true),
+      grilleMat
+    );
+    grille.position.y = 0.12; // spans ~ -0.03 .. +0.27
+    grilleMesh.add(grille);
+    micGroup.add(grilleMesh);
+
+    // --- XLR connector assembly (base + stand-adapter thread) ---
+    const xlrConnector = new THREE.Group();
+    const xlrBase = enableShadows(new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.055, 0.05, 16),
+      xlrMat
+    ));
+    xlrBase.position.y = -0.355 - 0.025; // lowest functional point, below taper
+    xlrConnector.add(xlrBase);
+
+    const thread = enableShadows(new THREE.Mesh(
+      new THREE.CylinderGeometry(0.04, 0.04, 0.06, 16),
+      xlrMat
+    ));
+    thread.position.y = xlrBase.position.y - 0.025 - 0.03; // below XLR base
+    xlrConnector.add(thread);
+    micGroup.add(xlrConnector);
+
+    // ---------------------------------------------------------------------
+    // Shock mount (spider) around the lower body
+    //   outer + inner torus rings (horizontal), 8 sagging elastic bands,
+    //   and a small mount arm tying the inner ring to the body.
+    // ---------------------------------------------------------------------
+    const ringPlaneY = -0.08;
+
+    const shockMountOuter = new THREE.Group();
+    const outerRing = enableShadows(new THREE.Mesh(
+      new THREE.TorusGeometry(0.22, 0.015, 8, 32),
+      ringMat
+    ));
+    outerRing.rotation.x = Math.PI / 2; // lay flat -> encircles vertical mic
+    outerRing.position.y = ringPlaneY;
+    shockMountOuter.add(outerRing);
+    micGroup.add(shockMountOuter);
+
+    const shockMountInner = new THREE.Group();
+    const innerRing = enableShadows(new THREE.Mesh(
+      new THREE.TorusGeometry(0.14, 0.012, 8, 32),
+      ringMat
+    ));
+    innerRing.rotation.x = Math.PI / 2;
+    innerRing.position.y = ringPlaneY - 0.02; // slightly lower -> spider depth
+    shockMountInner.add(innerRing);
+
+    // mount arm: inner ring -> body
+    const arm = enableShadows(new THREE.Mesh(
+      new THREE.CylinderGeometry(0.012, 0.012, 0.08, 8),
+      ringMat
+    ));
+    arm.rotation.z = Math.PI / 2; // horizontal
+    arm.position.set(0.115, ringPlaneY - 0.02, 0); // bridging inner ring to body
+    shockMountInner.add(arm);
+    micGroup.add(shockMountInner);
+
+    // --- 8 elastic suspension bands (sagging tubes outer<->inner) ---
+    const elasticBands = [];
+    const bandCount = 8;
+    const outerR = 0.22;
+    const innerR = 0.14;
+    for (let i = 0; i < bandCount; i++) {
+      const a0 = (i / bandCount) * Math.PI * 2;
+      const a1 = a0 + Math.PI / bandCount; // cross slightly -> spider weave
+
+      const pOuter = new THREE.Vector3(
+        Math.cos(a0) * outerR, ringPlaneY, Math.sin(a0) * outerR
+      );
+      const pInner = new THREE.Vector3(
+        Math.cos(a1) * innerR, ringPlaneY - 0.02, Math.sin(a1) * innerR
+      );
+      const mid = new THREE.Vector3().addVectors(pOuter, pInner).multiplyScalar(0.5);
+      mid.y -= 0.06; // sag downward
+
+      const curve = new THREE.CatmullRomCurve3([pOuter, mid, pInner]);
+      const tube = new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 24, 0.006, 8, false),
+        bandMat
+      );
+      enableShadows(tube);
+
+      // Wrap each band in its own group so it can scatter independently.
+      const bandGroup = new THREE.Group();
+      bandGroup.add(tube);
+      micGroup.add(bandGroup);
+      elasticBands.push(bandGroup);
+    }
+
+    // Center the whole assembly vertically in frame.
+    micGroup.position.y = 0.03;
+
+    // ---------------------------------------------------------------------
+    // Lighting — dramatic four-light studio product setup
+    // ---------------------------------------------------------------------
+    const target = new THREE.Object3D();
+    target.position.set(0, 0, 0);
+    scene.add(target);
+
+    // NOTE: physicallyCorrectLights uses candela/lux with inverse-square
+    // falloff, so the spec's nominal intensities are scaled up here to land
+    // the intended dramatic exposure over the ~3-unit light distances.
+    // Key light (warm) — long premium specular highlight along the body
+    const keyLight = new THREE.SpotLight(0xfff5e0, 55, 0, 0.25, 0.4, 1.0);
+    keyLight.position.set(-1.5, 2.5, 1.5);
+    keyLight.target = target;
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.near = 0.5;
+    keyLight.shadow.camera.far = 8;
+    keyLight.shadow.bias = -0.0005;
+    scene.add(keyLight);
+
+    // Rim light (cool) — separates the silhouette from the black background
+    const rimLight = new THREE.SpotLight(0xa0c8ff, 34, 0, 0.3, 0.6, 1.0);
+    rimLight.position.set(2.0, 1.5, -1.5);
+    rimLight.target = target;
+    scene.add(rimLight);
+
+    // Fill light (lux, no distance falloff) — kept low so the rubber bands
+    // and lower hardware read as matte dark, not lit-up gray.
+    const fillLight = new THREE.DirectionalLight(0xffffff, 0.55);
+    fillLight.position.set(0, -2, 1);
+    scene.add(fillLight);
+
+    // Warm accent near the XLR base — finite range keeps the glow local to
+    // the base instead of spilling warm light onto the rubber bands.
+    const accentLight = new THREE.PointLight(0xff6030, 2.2, 1.0, 2);
+    accentLight.position.set(0.5, -0.5, 0.8);
+    scene.add(accentLight);
+
+    // Hair of hemispheric light so deep shadows never crush to pure black.
+    const hemi = new THREE.HemisphereLight(0x4a5466, 0x0a0a0a, 0.28);
+    scene.add(hemi);
+
+    // ---------------------------------------------------------------------
+    // Floating dust particles
+    // ---------------------------------------------------------------------
+    const particleCount = 200;
+    const positions = new Float32Array(particleCount * 3);
+    for (let i = 0; i < particleCount; i++) {
+      // uniform-ish distribution inside a sphere of radius 2.0
+      let x, y, z, d;
+      do {
+        x = (Math.random() * 2 - 1);
+        y = (Math.random() * 2 - 1);
+        z = (Math.random() * 2 - 1);
+        d = x * x + y * y + z * z;
+      } while (d > 1);
+      positions[i * 3 + 0] = x * 2.0;
+      positions[i * 3 + 1] = y * 2.0;
+      positions[i * 3 + 2] = z * 2.0;
+    }
+    const particleGeo = new THREE.BufferGeometry();
+    particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const particleMat = new THREE.PointsMaterial({
+      color: 0xffffff,
+      size: 0.003,
+      transparent: true,
+      opacity: 0.3,
+      depthWrite: false,
+      sizeAttenuation: true
+    });
+    const particles = new THREE.Points(particleGeo, particleMat);
+    scene.add(particles);
+
+    // ---------------------------------------------------------------------
+    // OrbitControls (manual inspection) — does not fight the auto camera
+    // ---------------------------------------------------------------------
+    const controls = new THREE.OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.enablePan = false;
+    controls.minDistance = 0.5;
+    controls.maxDistance = 8.0; // allow pulling well back for inspection
+    controls.target.set(0, 0, 0);
+
+    // Cinematic auto-rotation via OrbitControls' own autoRotate: it only
+    // advances the azimuth and PRESERVES the user's zoom distance and
+    // elevation, so manually zooming out never snaps back in.
+    controls.autoRotate = true;
+    controls.autoRotateSpeed = 1.2;
+
+    let idleTimer = null;
+    controls.addEventListener('start', function () {
+      controls.autoRotate = false; // user takes control -> stop spinning
+      if (idleTimer) clearTimeout(idleTimer);
+    });
+    controls.addEventListener('end', function () {
+      // resume the slow spin from the user's CURRENT view after a short idle
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(function () { controls.autoRotate = true; }, 4000);
+    });
+
+    // ---------------------------------------------------------------------
+    // Explosion / reassembly animation (GSAP, infinite loop)
+    // ---------------------------------------------------------------------
+    // Record exact original transforms so reassembly never drifts.
+    const animParts = [];
+    function registerPart(obj, explode) {
+      animParts.push({
+        obj: obj,
+        orig: {
+          x: obj.position.x, y: obj.position.y, z: obj.position.z,
+          rx: obj.rotation.x, ry: obj.rotation.y, rz: obj.rotation.z,
+          s: obj.scale.x
+        },
+        explode: explode
+      });
+    }
+
+    registerPart(mainBody,        { x: 0,    y: 0,    z: 0,   rx: 0,    ry: 0, rz: 0, s: 1 });
+    registerPart(topDome,         { x: 0,    y: 0.5,  z: 0,   rx: 0,    ry: 0, rz: 0, s: 1 });
+    registerPart(grilleMesh,      { x: 0.4,  y: 0.1,  z: 0,   rx: 0.3,  ry: 0, rz: 0, s: 1 });
+    registerPart(shockMountOuter, { x: 0,    y: -0.3, z: 0,   rx: 0,    ry: 0, rz: 0, s: 1.3 });
+    registerPart(shockMountInner, { x: 0,    y: -0.15,z: 0,   rx: 0,    ry: 0, rz: 0, s: 1 });
+    registerPart(xlrConnector,    { x: 0,    y: -0.6, z: 0,   rx: 0,    ry: 0, rz: 0, s: 1 });
+
+    // each elastic band scatters radially outward in a distinct direction
+    elasticBands.forEach(function (band, i) {
+      const a = (i / bandCount) * Math.PI * 2;
+      registerPart(band, {
+        x: Math.cos(a) * 0.5,
+        y: (i % 2 === 0 ? 0.22 : -0.22),
+        z: Math.sin(a) * 0.5,
+        rx: Math.cos(a) * 0.8,
+        ry: a,
+        rz: Math.sin(a) * 0.8,
+        s: 1
+      });
+    });
+
+    const tl = gsap.timeline({ repeat: -1, repeatDelay: 0.5 });
+
+    // Phase 1 — explode outward (0 -> 2s), staggered ~0.1s, power2.out
+    animParts.forEach(function (p, i) {
+      const start = Math.min(i * 0.1, 0.7);
+      tl.to(p.obj.position, {
+        x: p.explode.x, y: p.explode.y, z: p.explode.z,
+        duration: 1.2, ease: 'power2.out'
+      }, start);
+      tl.to(p.obj.rotation, {
+        x: p.explode.rx, y: p.explode.ry, z: p.explode.rz,
+        duration: 1.2, ease: 'power2.out'
+      }, start);
+      tl.to(p.obj.scale, {
+        x: p.explode.s, y: p.explode.s, z: p.explode.s,
+        duration: 1.2, ease: 'power2.out'
+      }, start);
+    });
+
+    // Phase 2 — hold exploded (2 -> 3.5s) with slow subtle rotations
+    tl.to(topDome.rotation,         { y: '+=0.6', duration: 1.5, ease: 'sine.inOut' }, 2.0);
+    tl.to(grilleMesh.rotation,      { y: '+=0.5', duration: 1.5, ease: 'sine.inOut' }, 2.0);
+    tl.to(shockMountOuter.rotation, { y: '+=0.7', duration: 1.5, ease: 'sine.inOut' }, 2.0);
+    tl.to(shockMountInner.rotation, { y: '-=0.5', duration: 1.5, ease: 'sine.inOut' }, 2.0);
+    tl.to(xlrConnector.rotation,    { y: '+=0.4', duration: 1.5, ease: 'sine.inOut' }, 2.0);
+
+    // Phase 3 — reassemble exactly to originals (3.5 -> 5s), power3.inOut
+    animParts.forEach(function (p) {
+      tl.to(p.obj.position, {
+        x: p.orig.x, y: p.orig.y, z: p.orig.z,
+        duration: 1.5, ease: 'power3.inOut'
+      }, 3.5);
+      tl.to(p.obj.rotation, {
+        x: p.orig.rx, y: p.orig.ry, z: p.orig.rz,
+        duration: 1.5, ease: 'power3.inOut'
+      }, 3.5);
+      tl.to(p.obj.scale, {
+        x: p.orig.s, y: p.orig.s, z: p.orig.s,
+        duration: 1.5, ease: 'power3.inOut'
+      }, 3.5);
+    });
+
+    // ---------------------------------------------------------------------
+    // Render loop
+    // ---------------------------------------------------------------------
+    function animate() {
+      requestAnimationFrame(animate);
+
+      // controls.update() drives damping AND the cinematic auto-rotation,
+      // while fully respecting the user's current zoom and viewing angle.
+      controls.update();
+
+      particles.rotation.y += 0.0003;
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    // ---------------------------------------------------------------------
+    // Resize
+    // ---------------------------------------------------------------------
+    window.addEventListener('resize', function () {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // expose tiny hooks for automated verification only
+    window.__micReady = true;
+    window.__tl = tl;
+    window.__mic = micGroup;
+    window.__controls = controls;
+    window.__camera = camera;
+    window.__seek = function (t) { tl.pause(); tl.time(t); renderer.render(scene, camera); };
+    window.__play = function () { tl.play(); };
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>다이나믹 마이크 — 테크니컬 분해 쇼케이스</title>
+<style>
+  /* ---------- 전역 / 배경 ---------- */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+
+  /* 배경 그라디언트 (어두운 스튜디오) — z-index 0, 가장 뒤 */
+  #bg {
+    position: fixed; inset: 0; z-index: 0;
+    background: radial-gradient(ellipse at 50% 45%, #0d0d14 0%, #050508 60%, #000000 100%);
+  }
+
+  /* 메인 캔버스 — z-index 1 */
+  #app { position: fixed; inset: 0; z-index: 1; display: block; }
+
+  /* CSS2D 라벨 오버레이 — z-index 2 */
+  #labels { position: fixed; inset: 0; z-index: 2; pointer-events: none; overflow: hidden; }
+
+  /* 비네트 — z-index 3 */
+  #vignette {
+    position: fixed; inset: 0; z-index: 3; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 50%, transparent 40%, rgba(0,0,0,0.55) 100%);
+  }
+
+  /* ---------- UI 텍스트 (z-index 4) ---------- */
+  .ui { position: fixed; z-index: 4; pointer-events: none;
+        font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+
+  #caption {
+    left: 0; right: 0; bottom: 64px; text-align: center;
+    font-size: 11px; letter-spacing: 5px; text-indent: 5px;
+    color: rgba(255,255,255,0.45); text-transform: uppercase;
+  }
+  #hint {
+    left: 32px; bottom: 32px;
+    font-size: 10px; letter-spacing: 3px;
+    color: rgba(255,255,255,0.25); text-transform: uppercase;
+  }
+  #indicator {
+    right: 32px; bottom: 32px; text-align: right;
+    font-size: 9px; letter-spacing: 2px;
+    color: rgba(255,255,255,0.3); text-transform: uppercase;
+  }
+  #indicator .bar {
+    margin-top: 8px; width: 120px; height: 2px; margin-left: auto;
+    background: rgba(255,255,255,0.1); border-radius: 2px; overflow: hidden;
+  }
+  #indicator .bar > i {
+    display: block; height: 100%; width: 0%;
+    background: rgba(255,255,255,0.65); transition: width 0.05s linear;
+  }
+
+  /* ---------- 부품 라벨 (CSS2DObject) ----------
+     좌/우 레일 분리(.left/.right)로 라벨 겹침 회피. 도트는 안쪽(축) 방향에 찍힘. */
+  .part-label {
+    position: absolute;
+    font-family: 'Helvetica Neue', 'Apple SD Gothic Neo', Helvetica, Arial, sans-serif;
+    font-size: 10px; letter-spacing: 2px; white-space: nowrap;
+    color: rgba(255,255,255,0.72);
+    opacity: 0; pointer-events: none;
+    text-shadow: 0 0 12px rgba(0,0,0,0.95);
+  }
+  /* 공통 도트 */
+  .part-label::before {
+    content: ''; position: absolute; top: 50%;
+    width: 5px; height: 5px; margin-top: -2.5px; border-radius: 50%;
+    background: rgba(255,255,255,0.7);
+    box-shadow: 0 0 8px rgba(160,200,255,0.6);
+  }
+  /* 우측 라벨: 텍스트가 오른쪽으로, 도트는 왼쪽 */
+  .part-label.right { padding-left: 16px; text-align: left; }
+  .part-label.right::before { left: 0; }
+  /* 좌측 라벨: 텍스트가 왼쪽으로, 도트는 오른쪽 */
+  .part-label.left  { padding-right: 16px; text-align: right; }
+  .part-label.left::before  { right: 0; }
+
+  #loading {
+    position: fixed; inset: 0; z-index: 5; display: flex;
+    align-items: center; justify-content: center; background: #000;
+    color: rgba(255,255,255,0.4); font-family: 'Helvetica Neue', sans-serif;
+    font-size: 11px; letter-spacing: 4px; text-transform: uppercase;
+    transition: opacity 0.6s ease;
+  }
+</style>
+</head>
+<body>
+  <div id="bg"></div>
+  <canvas id="app"></canvas>
+  <div id="labels"></div>
+  <div id="vignette"></div>
+
+  <!-- 화면 글자 제거: 캡션/힌트/인디케이터 텍스트 없음. 진행 바 그래픽만 유지 -->
+  <div id="indicator" class="ui">
+    <div class="bar"><i id="barFill"></i></div>
+  </div>
+  <div id="loading"></div>
+
+  <!-- CDN: importmap (외부 .glb/.hdr/이미지 의존 없음, 더블클릭으로 실행) -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+  import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+  import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+  import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+  import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+  import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+  import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+  import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+  /* =========================================================================
+     마이크 쇼케이스 — Sennheiser e945 모티프 / 테크니컬 분해(exploded view)
+     • 줌인(카메라 근접) → 부품이 축 정렬로 분해
+     • 줌아웃 → 정확히 재결합
+     • 드래그 → 오빗 회전
+     microphone.html 의 시네마틱 톤(어두운 스튜디오/금속/소프트 조명)을 계승.
+     ========================================================================= */
+
+  // 분해 스프레드 전역 배율 (1.0 = 사양값 그대로, 작을수록 컴팩트하게 펼침)
+  const EXPLODE_SCALE = 0.62;
+
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const easeInOutCubic = (t) => (t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2, 3)/2);
+
+  // ============================================================ RENDERER
+  const canvas = document.getElementById('app');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // 성능: 픽셀비 상한 2
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x000000, 0);                 // 배경은 CSS gradient가 담당
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;  // microphone.html 과 동일 톤매핑
+  renderer.toneMappingExposure = 1.15;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  // ============================================================ SCENE / CAMERA
+  const scene = new THREE.Scene();
+  scene.background = null;
+
+  const camera = new THREE.PerspectiveCamera(38, window.innerWidth/window.innerHeight, 0.01, 100);
+  camera.position.set(0, 0.04, 2.20); // DIST_MAX 에서 시작 → 처음엔 완전 결합 상태
+
+  const micGroup = new THREE.Group(); // 모델 루트 (원점 고정 → part.position 이 곧 월드좌표)
+  scene.add(micGroup);
+
+  // 전역 컨테이너
+  const parts = [];      // 분해 단위 그룹들
+  const allMeshes = [];  // 레이캐스트(hover)용 평면 리스트
+  const _tmp = new THREE.Vector3();
+
+  /* =========================================================================
+     ENVIRONMENT — RoomEnvironment 런타임 생성 (외부 .hdr 불필요)
+     ========================================================================= */
+  function setupEnvironment() {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+  }
+
+  /* =========================================================================
+     다이아몬드 메쉬 alphaMap — canvas 절차적 생성 (그릴 바스켓 표현)
+     ========================================================================= */
+  function createMeshTexture() {
+    const c = document.createElement('canvas');
+    c.width = c.height = 512;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 512, 512);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.6; // 와이어 굵기 ↑ → 직조 메쉬가 또렷하게
+    for (let i = -512; i < 1024; i += 15) { // 대각선 ↗
+      ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + 512, 512); ctx.stroke();
+    }
+    for (let i = -512; i < 1024; i += 15) { // 대각선 ↘ → 다이아몬드 격자
+      ctx.beginPath(); ctx.moveTo(i, 512); ctx.lineTo(i + 512, 0); ctx.stroke();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(5, 4); // 더 촘촘한 다이아몬드 패턴
+    tex.anisotropy = 8;   // 비스듬한 각도에서도 선명
+    return tex;
+  }
+  const meshTex = createMeshTexture();
+
+  /* =========================================================================
+     MATERIALS — microphone.html 의 금속/무광 질감 계승 (MeshPhysicalMaterial)
+     ========================================================================= */
+  const M = {
+    body:      new THREE.MeshPhysicalMaterial({ color:0x0f0f0f, metalness:0.10, roughness:0.55, clearcoat:0.25, clearcoatRoughness:0.4 }),
+    bodyLabel: new THREE.MeshPhysicalMaterial({ color:0x0f0f0f, metalness:0.20, roughness:0.50, clearcoat:0.5,  clearcoatRoughness:0.3 }),
+    grip:      new THREE.MeshPhysicalMaterial({ color:0x0d0d0d, metalness:0.10, roughness:0.65 }),
+    metalRing: new THREE.MeshPhysicalMaterial({ color:0x1a1a1a, metalness:0.95, roughness:0.18, envMapIntensity:1.2 }),
+    darkChrome:new THREE.MeshPhysicalMaterial({ color:0x222222, metalness:0.95, roughness:0.12, envMapIntensity:1.3 }),
+    domeMetal: new THREE.MeshPhysicalMaterial({ color:0x141414, metalness:0.85, roughness:0.25 }),
+    grille:    new THREE.MeshPhysicalMaterial({ color:0x2c2c2c, metalness:0.95, roughness:0.18, alphaMap:meshTex, bumpMap:meshTex, bumpScale:0.9, transparent:true, side:THREE.DoubleSide, envMapIntensity:1.35 }),
+    grilleLow: new THREE.MeshPhysicalMaterial({ color:0x232323, metalness:0.95, roughness:0.20, alphaMap:meshTex, bumpMap:meshTex, bumpScale:0.9, transparent:true, side:THREE.DoubleSide, envMapIntensity:1.25 }),
+    gold:      new THREE.MeshPhysicalMaterial({ color:0xc8a020, metalness:0.85, roughness:0.25, envMapIntensity:1.2 }),
+    silver:    new THREE.MeshPhysicalMaterial({ color:0xcccccc, metalness:0.98, roughness:0.04, envMapIntensity:1.5 }),
+    foam:      new THREE.MeshPhysicalMaterial({ color:0x1a1108, metalness:0.0,  roughness:1.0,  transparent:true, opacity:0.88 }),
+    plastic:   new THREE.MeshPhysicalMaterial({ color:0x1a1a1a, metalness:0.10, roughness:0.70 }),
+    steel:     new THREE.MeshPhysicalMaterial({ color:0x888888, metalness:0.90, roughness:0.30 }),
+    transf:    new THREE.MeshPhysicalMaterial({ color:0x2a1a0a, metalness:0.40, roughness:0.60 }),
+    pcb:       new THREE.MeshPhysicalMaterial({ color:0x0a1a0a, metalness:0.05, roughness:0.75, emissive:0x001a00, emissiveIntensity:0.15 }),
+    cap:       new THREE.MeshPhysicalMaterial({ color:0xcc8800, metalness:0.60, roughness:0.40 }),
+    resistor:  new THREE.MeshPhysicalMaterial({ color:0x884400, metalness:0.20, roughness:0.70 }),
+    wireR:     new THREE.MeshStandardMaterial({ color:0xcc1414, metalness:0.1, roughness:0.6 }),
+    wireK:     new THREE.MeshStandardMaterial({ color:0x111111, metalness:0.1, roughness:0.6 }),
+    wireG:     new THREE.MeshStandardMaterial({ color:0x14a014, metalness:0.1, roughness:0.6 }),
+    screw:     new THREE.MeshPhysicalMaterial({ color:0xbbbbbb, metalness:0.95, roughness:0.10, envMapIntensity:1.3 }),
+    xlrHouse:  new THREE.MeshPhysicalMaterial({ color:0x1a1a1a, metalness:0.70, roughness:0.30 }),
+    endcap:    new THREE.MeshPhysicalMaterial({ color:0x1a1a1a, metalness:0.85, roughness:0.20, envMapIntensity:1.2 }),
+  };
+
+  /* =========================================================================
+     라벨 컨테이너 / CSS2D
+     ========================================================================= */
+  const labelRenderer = new CSS2DRenderer({ element: document.getElementById('labels') });
+  labelRenderer.setSize(window.innerWidth, window.innerHeight);
+
+  /* =========================================================================
+     부품 생성 헬퍼
+       makePart : 분해 단위 그룹 생성 + userData 등록 (+ 선택적 라벨)
+       addMesh  : 그룹에 메쉬 추가 (재질 clone → hover emissive 격리)
+     ========================================================================= */
+  // label/side 파라미터는 호환을 위해 받기만 하고 사용 안 함(화면 글자 제거 요청).
+  function makePart(name, { home, move, spin = 0, delay = 0, label = null, side = 'R' }) {
+    const g = new THREE.Group();
+    g.name = name;
+    const mv = move ? move.clone() : new THREE.Vector3();
+    const len = mv.length();
+    g.userData = {
+      home: home.clone(),
+      explodeDir: len > 1e-6 ? mv.clone().normalize() : new THREE.Vector3(0,1,0),
+      explodeDist: len * EXPLODE_SCALE,
+      spin, delay, meshes: [], labelEl: null,
+    };
+    g.position.copy(home);
+    micGroup.add(g);
+    parts.push(g);
+    // 부품 라벨(텍스트) 미생성 — 리더 라인 등 그래픽 요소만 유지
+    return g;
+  }
+
+  function addMesh(part, geo, mat, pos, rot) {
+    const m = new THREE.Mesh(geo, mat.clone()); // clone → 부품별 emissive 독립
+    if (pos) m.position.copy(pos);
+    if (rot) m.rotation.set(rot.x || 0, rot.y || 0, rot.z || 0);
+    m.castShadow = true; m.receiveShadow = true;
+    m.userData.baseEmissive = m.material.emissive.clone();
+    m.userData.baseEmissiveInt = m.material.emissiveIntensity;
+    m.userData.part = part;
+    part.add(m);
+    part.userData.meshes.push(m);
+    allMeshes.push(m);
+    return m;
+  }
+
+  const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+  /* =========================================================================
+     SPRING / SCREW 보조 지오메트리
+     ========================================================================= */
+  function springGeometry() {
+    const pts = [], turns = 3, segs = 48, h = 0.018, r = 0.0045;
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2 * turns;
+      pts.push(new THREE.Vector3(Math.cos(a) * r, (i / segs - 0.5) * h, Math.sin(a) * r));
+    }
+    return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 60, 0.0012, 6, false);
+  }
+  const SPRING_GEO = springGeometry();
+
+  // 나사: 육각 머리 + 샤프트 (작은 부품 → 저세그먼트)
+  function addScrew(part) {
+    addMesh(part, new THREE.CylinderGeometry(0.003, 0.003, 0.0015, 6), M.screw, V(0, 0.003, 0));
+    addMesh(part, new THREE.CylinderGeometry(0.0015, 0.0015, 0.006, 8), M.screw, V(0, -0.001, 0));
+  }
+
+  /* =========================================================================
+     createMicModel() — 부품 생성 + userData 지정 + parts 배열 등록
+     모델 길이축 = Y. 조립 상태에서 위(+Y)=그릴, 아래(-Y)=XLR.
+     home = 조립 위치(부품 중심), move = 조립→분해 변위 벡터(스케일 전).
+     ========================================================================= */
+  function createMicModel() {
+
+    // ===== A. 그릴 어셈블리 (상단, +Y 로 분해) =====================
+    // A-1 탑 돔 캡 — 반구, 그릴 최상단 마감
+    const dome = makePart('domeCap', { home:V(0,0.170,0), move:V(0,0.45,0.05), spin:Math.PI*0.3, delay:0.34, label:'상단 돔 캡', side:'R' });
+    addMesh(dome, new THREE.SphereGeometry(0.033, 32, 16, 0, Math.PI*2, 0, Math.PI/2), M.domeMetal);
+
+    // A-2 어퍼 메쉬 실린더 (다이아몬드 메쉬)
+    const upMesh = makePart('upperMesh', { home:V(0,0.140,0), move:V(0,0.30,0), delay:0.26, label:'어퍼 메쉬 바스켓', side:'R' });
+    addMesh(upMesh, new THREE.CylinderGeometry(0.033, 0.033, 0.060, 32, 1, true), M.grille);
+
+    // A-3 로어 메쉬 실린더 (약간 더 어두운 톤)
+    const loMesh = makePart('lowerMesh', { home:V(0,0.075,0), move:V(0,0.18,0), delay:0.20, label:'로어 메쉬 바스켓', side:'L' });
+    addMesh(loMesh, new THREE.CylinderGeometry(0.033, 0.033, 0.070, 32, 1, true), M.grilleLow);
+
+    // A-4 그릴 바텀 링 (메쉬 바스켓 하단 마감)
+    const grRing = makePart('grilleBottomRing', { home:V(0,0.040,0), move:V(0,0.10,0), spin:Math.PI*0.5, delay:0.14 });
+    addMesh(grRing, new THREE.TorusGeometry(0.033, 0.004, 8, 32), M.darkChrome, null, V(Math.PI/2,0,0));
+
+    // ===== B. 캡슐 어셈블리 (그릴 내부, 분산 분해) ==================
+    // B-1 내부 폼 윈드스크린 (캡슐 감싸는 구형 폼)
+    const foam = makePart('foam', { home:V(0,0.085,0), move:V(-0.06,0.25,0), delay:0.05, label:'폼 윈드스크린', side:'L' });
+    addMesh(foam, new THREE.SphereGeometry(0.026, 16, 16), M.foam);
+
+    // B-2 다이나믹 캡슐 엘리먼트 (하우징 + 골드 다이어프램 ×2)
+    const caps = makePart('capsule', { home:V(0,0.070,0), move:V(0.04,0.35,0), delay:0.02, label:'다이나믹 캡슐', side:'R' });
+    addMesh(caps, new THREE.CylinderGeometry(0.018, 0.018, 0.022, 24), M.plastic);
+    addMesh(caps, new THREE.CircleGeometry(0.016, 24), M.gold, V(0, 0.0115, 0), V(-Math.PI/2,0,0)); // 앞면(위)
+    addMesh(caps, new THREE.CircleGeometry(0.016, 24), M.gold, V(0,-0.0115, 0), V(Math.PI/2,0,0));   // 뒷면(아래)
+
+    // B-3 캡슐 홀더 / 내부 바스켓
+    const holder = makePart('holder', { home:V(0,0.050,0), move:V(0.08,0.20,0), delay:0.04, label:'캡슐 홀더', side:'R' });
+    addMesh(holder, new THREE.CylinderGeometry(0.022, 0.022, 0.035, 16), M.plastic);
+
+    // B-4 쇼크 마운트 스프링 ×4 — 캡슐 홀더 둘레 90° 간격, radial 분해
+    // home 반경 0.020: 코일 외경 포함해도 그릴(0.033) 안쪽에 완전히 수납 → 결합 실루엣 깔끔
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 2;
+      const dir = V(Math.cos(a), 0, Math.sin(a));
+      const home = V(Math.cos(a) * 0.020, 0.050, Math.sin(a) * 0.020);
+      const move = V(Math.cos(a) * 0.15, 0.12, Math.sin(a) * 0.15); // radial + 약간 +Y
+      const sp = makePart('spring' + i, {
+        home, move, spin: Math.PI*2, delay: 0.06,
+        label: i === 0 ? '쇼크 스프링' : null, side: 'L'
+      });
+      addMesh(sp, SPRING_GEO, M.steel);
+    }
+
+    // ===== C. 트랜지션 칼라 (그릴↔바디) ===========================
+    const upCollar = makePart('upperCollar', { home:V(0,0.036,0), move:V(0,0.06,0), spin:Math.PI*0.6, delay:0.12, label:'어퍼 칼라', side:'R' });
+    addMesh(upCollar, new THREE.CylinderGeometry(0.0345, 0.033, 0.008, 32), M.metalRing);
+
+    const loCollar = makePart('lowerCollar', { home:V(0,0.028,0), move:V(0,0.03,0), spin:Math.PI*0.6, delay:0.11 });
+    addMesh(loCollar, new THREE.CylinderGeometry(0.032, 0.032, 0.006, 32), M.metalRing);
+
+    // ===== D. 메인 핸들 바디 (분해 기준 원점) ======================
+    // D-1 메인 바디 튜브 (무광 고무 코팅) — 고정
+    const body = makePart('mainBody', { home:V(0,-0.017,0), move:V(0,0,0), delay:0.0, label:'메인 바디', side:'R' });
+    addMesh(body, new THREE.CylinderGeometry(0.032, 0.030, 0.085, 32), M.body);
+
+    // D-2 브랜드 라벨 영역 (바디 외주 동심 링) — 미세하게 +Z 분해
+    const label = makePart('brandLabel', { home:V(0,-0.020,0), move:V(0,0,0.07), delay:0.10 });
+    addMesh(label, new THREE.CylinderGeometry(0.0312, 0.0312, 0.030, 32, 1, true), M.bodyLabel);
+
+    // D-3 하단 그립 섹션 (하단으로 살짝 테이퍼)
+    const grip = makePart('lowerGrip', { home:V(0,-0.094,0), move:V(0,-0.04,0), delay:0.08 });
+    addMesh(grip, new THREE.CylinderGeometry(0.030, 0.028, 0.070, 32), M.grip);
+
+    // ===== E. 내부 전자 부품 (바디 내부, 측면 분해) ================
+    // E-1 출력 트랜스포머 (-X)
+    const transf = makePart('transformer', { home:V(0,-0.020,0), move:V(-0.25,0,0), delay:0.05, label:'출력 트랜스', side:'L' });
+    addMesh(transf, new THREE.CylinderGeometry(0.014, 0.014, 0.022, 16), M.transf);
+
+    // E-2 PCB 보드 (+X) — 수직 보드(긴 축 Y), 표면에 소형 컴포넌트
+    const pcb = makePart('pcb', { home:V(0,-0.080,0), move:V(0.22,-0.03,0), delay:0.06, label:'PCB 보드', side:'R' });
+    addMesh(pcb, new THREE.BoxGeometry(0.022, 0.040, 0.002), M.pcb);
+    // 캐패시터 ×2 (보드 +Z 면, Z축 방향으로 누움)
+    addMesh(pcb, new THREE.CylinderGeometry(0.002, 0.002, 0.004, 6), M.cap, V(-0.005, 0.010, 0.003), V(Math.PI/2,0,0));
+    addMesh(pcb, new THREE.CylinderGeometry(0.002, 0.002, 0.004, 6), M.cap, V( 0.005, 0.004, 0.003), V(Math.PI/2,0,0));
+    // 저항 ×3 (보드 면)
+    addMesh(pcb, new THREE.BoxGeometry(0.002, 0.002, 0.006), M.resistor, V(-0.006, -0.006, 0.002));
+    addMesh(pcb, new THREE.BoxGeometry(0.002, 0.002, 0.006), M.resistor, V( 0.000, -0.010, 0.002));
+    addMesh(pcb, new THREE.BoxGeometry(0.002, 0.002, 0.006), M.resistor, V( 0.006, -0.013, 0.002));
+
+    // E-3 내부 배선 하네스 (+X, 사선) — XLR 3선(빨강/검정/초록)
+    const harness = makePart('harness', { home:V(0,-0.130,0), move:V(0.15,0.05,0), delay:0.08, label:'배선 하네스', side:'L' });
+    const wireMats = [M.wireR, M.wireK, M.wireG];
+    for (let w = 0; w < 3; w++) {
+      const ox = (w - 1) * 0.004;
+      const curve = new THREE.CatmullRomCurve3([
+        V(ox, 0.045, 0.002), V(ox*1.5, 0.015, -0.004), V(-ox, -0.015, 0.004), V(ox*0.5, -0.045, 0)
+      ]);
+      addMesh(harness, new THREE.TubeGeometry(curve, 24, 0.0012, 6, false), wireMats[w]); // tube seg 낮춰 경량
+    }
+
+    // ===== F. 하단 XLR 어셈블리 (-Y 로 순차 분해) ==================
+    // F-1 하단 테이퍼 튜브
+    const taper = makePart('bottomTaper', { home:V(0,-0.149,0), move:V(0,-0.12,0), delay:0.12 });
+    addMesh(taper, new THREE.CylinderGeometry(0.028, 0.022, 0.040, 32), M.body);
+
+    // F-2 XLR 소켓 하우징
+    const xlrHouse = makePart('xlrHousing', { home:V(0,-0.182,0), move:V(0,-0.22,0), delay:0.20, label:'XLR 하우징', side:'R' });
+    addMesh(xlrHouse, new THREE.CylinderGeometry(0.020, 0.020, 0.025, 16), M.xlrHouse);
+
+    // F-3 XLR 핀 ×3 (삼각 배치, 실버 금속)
+    const pins = makePart('xlrPins', { home:V(0,-0.182,0), move:V(0,-0.32,0), delay:0.30, label:'XLR 핀', side:'L' });
+    for (let i = 0; i < 3; i++) {
+      const a = -Math.PI/2 + i * (Math.PI*2/3);
+      addMesh(pins, new THREE.CylinderGeometry(0.002, 0.002, 0.018, 8), M.silver,
+        V(Math.cos(a)*0.008, 0, Math.sin(a)*0.008));
+    }
+
+    // F-4 바닥 엔드캡
+    const endcap = makePart('bottomEndCap', { home:V(0,-0.198,0), move:V(0,-0.38,0), delay:0.38, label:'바닥 엔드캡', side:'R' });
+    addMesh(endcap, new THREE.CylinderGeometry(0.022, 0.022, 0.008, 16), M.endcap);
+    addMesh(endcap, new THREE.CircleGeometry(0.022, 16), M.endcap, V(0,-0.004,0), V(Math.PI/2,0,0));
+
+    // ===== G. 디테일 — 나사/하드웨어 =============================
+    // G-1 그릴 마운트 나사 ×2 (그릴↔바디 접합부 양측, radial 분해 + 풀리는 스핀)
+    for (const s of [-1, 1]) {
+      const screw = makePart('grilleScrew' + (s>0?'R':'L'), {
+        home:V(s*0.033, 0.038, 0), move:V(s*0.12, 0, 0), spin:Math.PI*8, delay:0.32
+      });
+      // 나사가 부착면(±X) 법선을 향하도록 회전
+      screw.rotation.z = s > 0 ? -Math.PI/2 : Math.PI/2;
+      addScrew(screw);
+    }
+    // G-2 바닥 고정 나사 ×2 (-Y 분해 + 스핀)
+    for (const s of [-1, 1]) {
+      const screw = makePart('bottomScrew' + (s>0?'R':'L'), {
+        home:V(s*0.020, -0.170, 0.0), move:V(0, -0.10, 0), spin:Math.PI*8, delay:0.34
+      });
+      addScrew(screw);
+    }
+  }
+
+  /* =========================================================================
+     LEADER LINES — 각 부품 home → 현재 위치 연결 (특허 도면 느낌)
+     ========================================================================= */
+  let lineGeo, lineMat, leaderLines, linePos;
+  function setupLeaderLines() {
+    linePos = new Float32Array(parts.length * 6);
+    lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
+    lineMat = new THREE.LineBasicMaterial({ color:0xffffff, transparent:true, opacity:0 });
+    leaderLines = new THREE.LineSegments(lineGeo, lineMat);
+    leaderLines.frustumCulled = false;
+    scene.add(leaderLines);
+  }
+
+  /* =========================================================================
+     LIGHTS — 스튜디오 3점 + 보강 (microphone.html 톤 계승)
+     ========================================================================= */
+  function setupLights() {
+    RectAreaLightUniformsLib.init();
+
+    // a. Key — 우상단 따뜻한 소프트박스 (그림자 담당)
+    const key = new THREE.DirectionalLight(0xfff5e8, 2.8);
+    key.position.set(-1.2, 2.5, 1.8);
+    key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.camera.near = 0.1; key.shadow.camera.far = 8;
+    key.shadow.camera.left = -0.7; key.shadow.camera.right = 0.7;
+    key.shadow.camera.top = 0.7;  key.shadow.camera.bottom = -0.7;
+    key.shadow.radius = 3; key.shadow.bias = -0.0003;
+    scene.add(key);
+
+    // b. Rim — 뒤쪽 쿨 블루 림 (실루엣 분리)
+    const rim = new THREE.DirectionalLight(0xaaccff, 1.6);
+    rim.position.set(1.5, 1.0, -2.0);
+    scene.add(rim);
+
+    // c. Fill — 아래쪽 소프트 필
+    const fill = new THREE.DirectionalLight(0xffffff, 0.35);
+    fill.position.set(0.8, -0.5, 1.5);
+    scene.add(fill);
+
+    // d. Top Accent — 정수리 하이라이트
+    const topAccent = new THREE.PointLight(0xffffff, 0.5, 3, 2);
+    topAccent.position.set(0, 2.5, 0);
+    scene.add(topAccent);
+
+    // e. Ambient — 아주 약한 보조
+    scene.add(new THREE.AmbientLight(0x111122, 0.4));
+
+    // f. RectAreaLight — 소프트박스 반사 (좌측)
+    const rect = new THREE.RectAreaLight(0xfff0e0, 2.0, 2, 3);
+    rect.position.set(-1.5, 1.0, 0.8);
+    rect.lookAt(0, 0, 0);
+    scene.add(rect);
+  }
+
+  /* =========================================================================
+     FLOOR — 은은한 바닥 (그림자 수신). 분해 시 엔드캡이 뚫지 않도록 충분히 아래.
+     ========================================================================= */
+  function setupFloor() {
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(4, 4),
+      new THREE.MeshStandardMaterial({ color:0x050508, metalness:0.1, roughness:0.9, transparent:true, opacity:0.85 })
+    );
+    floor.rotation.x = -Math.PI/2;
+    floor.position.y = -0.5;
+    floor.receiveShadow = true;
+    scene.add(floor);
+  }
+
+  /* =========================================================================
+     POST-FX — EffectComposer (RenderPass → Bloom → OutputPass)
+     ========================================================================= */
+  let composer, bloomPass;
+  function setupPostFX() {
+    composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      0.20,  // strength — 금속 하이라이트만 살짝
+      0.50,  // radius
+      0.88   // threshold — 밝은 부분만
+    );
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass()); // 톤매핑 + sRGB 최종 출력
+  }
+
+  /* =========================================================================
+     CONTROLS — OrbitControls + 거리 기반 분해 트리거 + idle auto-rotate
+     ========================================================================= */
+  let controls;
+  // 완전분해 시 세로 스프레드(≈0.88)가 화면에 다 담기도록 줌 밴드를 바깥으로 이동.
+  const DIST_MIN = 1.50;  // 최근접 = 완전 분해 (이 거리에서 분해도 전체가 프레임에 들어옴)
+  const DIST_MAX = 2.20;  // 최원거리 = 완전 결합
+  let autoRotateTimer = null;
+
+  function setupControls() {
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.enablePan = false;
+    controls.minDistance = DIST_MIN;
+    controls.maxDistance = DIST_MAX;
+    controls.target.set(0, 0.0, 0); // 결합/분해 양쪽 모두 모델 중심(≈Y0) 정렬
+    controls.autoRotate = true;       // idle auto-rotate
+    controls.autoRotateSpeed = 0.4;
+    controls.rotateSpeed = 0.6;
+    controls.zoomSpeed = 0.8;
+
+    // 사용자 입력 시 auto-rotate 일시 정지 → 입력 종료 3초 후 재개
+    const pause = () => { controls.autoRotate = false; if (autoRotateTimer) clearTimeout(autoRotateTimer); };
+    const resume = () => { if (autoRotateTimer) clearTimeout(autoRotateTimer);
+                           autoRotateTimer = setTimeout(() => controls.autoRotate = true, 3000); };
+    renderer.domElement.addEventListener('pointerdown', pause);
+    renderer.domElement.addEventListener('touchstart', pause, { passive:true });
+    window.addEventListener('pointerup', resume);
+    window.addEventListener('touchend', resume);
+    renderer.domElement.addEventListener('wheel', () => { pause(); resume(); }, { passive:true });
+  }
+
+  /* =========================================================================
+     HOVER — Raycaster 로 부품 강조 (은은한 emissive)
+     ========================================================================= */
+  const raycaster = new THREE.Raycaster();
+  const pointer = new THREE.Vector2();
+  let hoverPart = null;
+
+  function setPartHover(part, on) {
+    if (!part) return;
+    for (const m of part.userData.meshes) {
+      if (on) { m.material.emissive.setRGB(1,1,1); m.material.emissiveIntensity = 0.08; }
+      else    { m.material.emissive.copy(m.userData.baseEmissive); m.material.emissiveIntensity = m.userData.baseEmissiveInt; }
+    }
+  }
+  function onPointerMove(e) {
+    pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+    pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+    raycaster.setFromCamera(pointer, camera);
+    const hits = raycaster.intersectObjects(allMeshes, false);
+    const next = hits.length ? hits[0].object.userData.part : null;
+    if (next !== hoverPart) { setPartHover(hoverPart, false); setPartHover(next, true); hoverPart = next; }
+  }
+  window.addEventListener('pointermove', onPointerMove);
+
+  /* =========================================================================
+     UI 갱신용 DOM 참조
+     ========================================================================= */
+  const barFill = document.getElementById('barFill');
+
+  /* =========================================================================
+     updateExplode — 모든 부품 위치/회전, 리더 라인, 라벨, UI 갱신
+     stagger: localT = clamp((easedT - delay)/(1 - delay))  → 중심부 먼저
+     ========================================================================= */
+  let explode = 0; // 스무딩된 분해도 (0=결합, 1=분해)
+
+  function updateExplode(easedT) {
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i], u = p.userData;
+      const localT = u.delay >= 1 ? 0 : clamp((easedT - u.delay) / (1 - u.delay), 0, 1);
+
+      // 위치: home → home + dir*dist 보간
+      _tmp.copy(u.home).addScaledVector(u.explodeDir, u.explodeDist * localT);
+      p.position.copy(_tmp);
+
+      // 회전: 나사/링류 스핀
+      if (u.spin) p.rotation.y = u.spin * localT;
+
+      // 리더 라인 (home → 현재 위치)
+      const o = i * 6;
+      linePos[o]   = u.home.x; linePos[o+1] = u.home.y; linePos[o+2] = u.home.z;
+      linePos[o+3] = p.position.x; linePos[o+4] = p.position.y; linePos[o+5] = p.position.z;
+
+      // 라벨 페이드 (분해 0.2 이후 등장)
+      if (u.labelEl) {
+        u.labelEl.style.opacity = Math.min(0.85, Math.max(0, (explode - 0.2) / 0.3) * 0.85);
+      }
+    }
+    lineGeo.attributes.position.needsUpdate = true;
+    lineMat.opacity = Math.max(0, (explode - 0.15) / 0.3) * 0.4; // 리더 라인 페이드인
+
+    barFill.style.width = (explode * 100).toFixed(0) + '%'; // 분해 인디케이터 바
+  }
+
+  /* =========================================================================
+     RESIZE
+     ========================================================================= */
+  function onResize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    camera.aspect = w / h; camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+    composer.setSize(w, h);
+    bloomPass.setSize(w, h);
+    labelRenderer.setSize(w, h);
+  }
+  window.addEventListener('resize', onResize);
+
+  /* =========================================================================
+     ANIMATE — controls.update → 거리→분해도 lerp → updateExplode → 렌더
+     ========================================================================= */
+  function animate() {
+    requestAnimationFrame(animate);
+    controls.update();
+
+    // 카메라 거리 → rawT (가까울수록 1)
+    const d = controls.getDistance();
+    const rawT = clamp((DIST_MAX - d) / (DIST_MAX - DIST_MIN), 0, 1);
+    explode += (rawT - explode) * 0.06; // 부드러운 추종 (damping)
+
+    updateExplode(easeInOutCubic(explode));
+
+    composer.render();
+    labelRenderer.render(scene, camera);
+  }
+
+  /* =========================================================================
+     INIT
+     ========================================================================= */
+  setupEnvironment();
+  setupLights();
+  setupFloor();
+  createMicModel();
+  setupLeaderLines();
+  setupPostFX();
+  setupControls();
+
+  // 첫 프레임 정렬 후 로딩 오버레이 페이드아웃
+  updateExplode(0);
+  const loading = document.getElementById('loading');
+  loading.style.opacity = '0';
+  setTimeout(() => loading.remove(), 700);
+
+  animate();
+  </script>
+</body>
+</html>
